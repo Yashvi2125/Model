@@ -27,9 +27,10 @@ router = APIRouter(tags=["planning"])
 @router.get("/api/ai/status")
 def status(_: User = Depends(current_user)):
     s = ai_status()
-    return {**s, "ready": s["gemini_configured"],
-            "notes": [] if s["gemini_configured"] and s["tavily_configured"] else
-            ([] if s["gemini_configured"] else ["GEMINI_API_KEY is missing: AI chat, conflict suggestions and itineraries are disabled."])
+    ready = s["gemini_configured"] or s.get("qwen_configured", False)
+    return {**s, "ready": ready,
+            "notes": [] if ready and s["tavily_configured"] else
+            ([] if ready else ["GEMINI_API_KEY is missing: AI chat, conflict suggestions and itineraries are disabled."])
             + ([] if s["tavily_configured"] else ["TAVILY_API_KEY is missing: itineraries are generated without live web research."])}
 
 
@@ -53,7 +54,8 @@ def by_version(version: int, a: TripAccess = Depends(trip_access), db: Session =
 
 @router.post("/api/trips/{trip_id}/itinerary/generate", response_model=ItineraryOut, status_code=202)
 def generate(body: GenerateIn, a: TripAccess = Depends(trip_access), db: Session = Depends(get_db)):
-    if not ai_status()["gemini_configured"]:
+    s = ai_status()
+    if not s["gemini_configured"] and not s.get("qwen_configured"):
         raise HTTPException(503, "The AI assistant isn't set up yet. Add GEMINI_API_KEY to the .env file and restart the backend.")
     try:
         it = svc.start_run(db, a.trip, a.user.id, (body.instructions or "").strip() or None)
@@ -155,7 +157,8 @@ async def re_estimate(a: TripAccess = Depends(trip_access), db: Session = Depend
     it = _latest_success(db, a.trip.id)
     if not it:
         raise HTTPException(400, "Generate an itinerary first. The budget is calculated from its stated costs.")
-    if not ai_status()["gemini_configured"]:
+    s = ai_status()
+    if not s["gemini_configured"] and not s.get("qwen_configured"):
         raise HTTPException(503, "The AI assistant isn't set up yet. Add GEMINI_API_KEY to the .env file.")
     await svc.estimate_budget(it.id)
     db.expire_all()

@@ -42,8 +42,14 @@ def _configured(value) -> bool:
 
 
 def ai_status() -> dict:
+    try:
+        s = get_settings()
+        qwen_key = getattr(ai_settings, "LOCAL_LLM_API_KEY", "") or getattr(s, "local_llm_api_key", "")
+    except Exception:
+        qwen_key = getattr(ai_settings, "LOCAL_LLM_API_KEY", "")
     return {
         "gemini_configured": _configured(ai_settings.GEMINI_API_KEY),
+        "qwen_configured": _configured(qwen_key),
         "tavily_configured": _configured(ai_settings.TAVILY_API_KEY),
         "model": ai_settings.GEMINI_MODEL,
         "model_chain": getattr(ai_settings, "GEMINI_MODEL_CHAIN", [ai_settings.GEMINI_MODEL]),
@@ -175,6 +181,70 @@ def friendly_error(exc: Exception) -> AIError:
 
 # ── core LLM helpers (google-genai native) ────────────────────────────────────
 
+_THINK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+
+
+def _strip_thinking(text: str) -> str:
+    cleaned = _THINK_RE.sub("", text or "")
+    cleaned = re.sub(r"<think>[\s\S]*$", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+async def _call_hosted_qwen_text(
+    system: str,
+    user: str,
+    qwen_model: str,
+    base_url: str,
+    api_key: str,
+    timeout: int,
+    feature: str,
+    priority: int,
+) -> str:
+    """Call an OpenAI-compatible hosted Qwen endpoint (e.g. Groq) with gateway metering."""
+    import httpx
+
+    norm_url = base_url.rstrip("/")
+    if not norm_url.endswith("/v1"):
+        norm_url = f"{norm_url}/v1"
+
+    if gateway.is_enabled():
+        await gateway.acquire_slot(
+            model=qwen_model,
+            priority=priority,
+            feature=feature,
+            timeout=timeout,
+        )
+
+    payload = {
+        "model": qwen_model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "temperature": 0.4,
+        "max_tokens": 1500,
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient(timeout=float(timeout)) as http:
+        resp = await http.post(f"{norm_url}/chat/completions", json=payload, headers=headers)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Error code: {resp.status_code} - {resp.text[:300]}")
+        body = resp.json()
+
+    usage = body.get("usage") or {}
+    total_tok = int(usage.get("total_tokens") or (int(usage.get("prompt_tokens", 0) or 0) + int(usage.get("completion_tokens", 0) or 0)))
+    if gateway.is_enabled() and total_tok > 0:
+        gateway.record_tokens(qwen_model, total_tok)
+
+    choices = body.get("choices") or []
+    content = ((choices[0].get("message") or {}).get("content") or "") if choices else ""
+    cleaned = _strip_thinking(content)
+    if not cleaned:
+        raise RuntimeError("Hosted Qwen returned an empty response")
+    return cleaned
+
+
 async def llm_text(
     system: str,
     user: str,
@@ -183,21 +253,80 @@ async def llm_text(
     priority: int = PRIORITY_URGENT,
 ) -> str:
     """
-    Single-turn text generation using the google-genai SDK.
-    Iterates through the model chain (GEMINI_MODEL_CHAIN) skipping cooled-down models.
-    Honours the global concurrency limit (2) and logs which model answered.
+    Single-turn text generation.
+    When LLM_PROVIDER == 'qwen' and LOCAL_LLM_API_KEY is set (hosted Groq Qwen),
+    tries Qwen first and falls back automatically to Google Gemini on 429/503/errors.
+    Otherwise iterates through the Gemini model chain (appending GA 2.5 fallbacks).
     """
-    effective_timeout = timeout or get_settings().ai_timeout_seconds
+    settings = get_settings()
+    effective_timeout = timeout or settings.ai_timeout_seconds
+    last_exc = None
+
+    llm_provider = (getattr(ai_settings, "LLM_PROVIDER", "") or getattr(settings, "llm_provider", "gemini")).lower()
+    qwen_key = getattr(ai_settings, "LOCAL_LLM_API_KEY", "") or getattr(settings, "local_llm_api_key", "")
+    qwen_model = getattr(ai_settings, "LOCAL_LLM_MODEL", "") or getattr(settings, "local_llm_model", "qwen2.5:3b-instruct")
+    qwen_url = getattr(ai_settings, "LOCAL_LLM_BASE_URL", "") or getattr(settings, "local_llm_base_url", "")
+
+    if llm_provider == "qwen" and _configured(qwen_key) and qwen_url and is_model_available(qwen_model) and gateway.is_model_available(qwen_model):
+        try:
+            content = await _call_hosted_qwen_text(
+                system=system,
+                user=user,
+                qwen_model=qwen_model,
+                base_url=qwen_url,
+                api_key=qwen_key,
+                timeout=effective_timeout,
+                feature=feature,
+                priority=priority,
+            )
+            log.info("AI call answered successfully by '%s' (feature: %s)", qwen_model, feature)
+            if gateway.is_enabled():
+                gateway.record_call(feature=feature, model=qwen_model, status=200)
+            cleaned_qwen = _strip_thinking(content)
+            if not cleaned_qwen:
+                raise RuntimeError("Hosted Qwen returned an empty response")
+            return cleaned_qwen
+        except QuotaSkippedError as exc:
+            log.info("AI call '%s' skipped to save quota", feature)
+            raise AIError(str(exc)) from exc
+        except QueueTimeoutError as exc:
+            last_exc = exc
+            log.warning("Qwen '%s' timed out in priority queue (feature: %s); falling back to Gemini", qwen_model, feature)
+        except asyncio.TimeoutError as exc:
+            last_exc = exc
+            if gateway.is_enabled():
+                gateway.record_call(feature=feature, model=qwen_model, status="timeout")
+            log.warning("Qwen '%s' timed out after %ds (feature: %s); falling back to Gemini", qwen_model, effective_timeout, feature)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if gateway.is_enabled():
+                status_code = getattr(exc, "status_code", None) or ("429" if is_rate_limit_error(exc) else "503" if is_overload_error(exc) else "error")
+                gateway.record_call(feature=feature, model=qwen_model, status=status_code)
+            if is_rate_limit_error(exc):
+                mark_model_cooldown(qwen_model, exc)
+                if gateway.is_enabled():
+                    gateway.learn_429(qwen_model, parse_retry_delay(exc))
+            log.warning("Hosted Qwen '%s' failed (%s) for feature '%s'; falling back to Gemini", qwen_model, exc, feature)
+
     model_chain = list(ai_settings.GEMINI_MODEL_CHAIN)
     if not model_chain:
         model_chain = [ai_settings.GEMINI_MODEL or "gemini-3.5-flash-lite"]
+    for stable_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+        if stable_m not in model_chain:
+            model_chain.append(stable_m)
 
     # Filter out models currently in cooldown; if all are in cooldown, try all as fallback
     candidate_models = [m for m in model_chain if is_model_available(m)]
     if not candidate_models:
         candidate_models = model_chain
 
-    client = _get_genai_client()
+    try:
+        client = _get_genai_client()
+    except AINotConfigured as exc:
+        if last_exc is not None:
+            raise friendly_error(last_exc) from last_exc
+        raise exc
+
     prompt = f"{system}\n\n{user}"
     import google.genai.types as genai_types
 
@@ -224,7 +353,6 @@ async def llm_text(
                 timeout=effective_timeout,
             )
 
-    last_exc = None
     response = None
     model_that_answered = None
 
@@ -262,7 +390,10 @@ async def llm_text(
                 log.warning("AI model '%s' rate limited (%s); falling back to next model", model_name, exc)
             else:
                 err_str = str(exc).lower()
-                is_recoverable = any(k in err_str for k in ("503", "404", "overloaded", "unavailable", "not_found"))
+                is_recoverable = any(k in err_str for k in (
+                    "503", "404", "400", "413", "bad request", "bad_request",
+                    "invalid_argument", "overloaded", "unavailable", "not_found", "location",
+                ))
                 if is_recoverable:
                     log.warning("AI model '%s' encountered recoverable error (%s); trying next model", model_name, exc)
                 else:
@@ -281,13 +412,14 @@ async def llm_text(
         except Exception:
             content = ""
 
-    if not content or not content.strip():
+    cleaned = _strip_thinking(content or "")
+    if not cleaned:
         raise AIError("The AI returned an empty response. Please try again.")
-    return content.strip()
+    return cleaned
 
 
 def extract_json(text: str) -> dict[str, Any]:
-    t = re.sub(r"^```(?:json)?|```$", "", text.strip(), flags=re.MULTILINE).strip()
+    t = re.sub(r"^```(?:json)?|```$", "", _strip_thinking(text), flags=re.MULTILINE).strip()
     start, end = t.find("{"), t.rfind("}")
     if start == -1 or end <= start:
         raise AIError("The AI response couldn't be understood. Please try again.")

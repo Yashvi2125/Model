@@ -486,3 +486,84 @@ async def test_turn1_planner_itinerary_recovered_when_turn2_researcher_hits_429(
     assert parse_itinerary(res.plan)["structured"] is True
 
 
+@pytest.mark.asyncio
+async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(user_a, monkeypatch):
+    """Verify POST /api/trips/{id}/budget/estimate and @ai chat_reply try hosted Qwen first
+    when LLM_PROVIDER=='qwen' & LOCAL_LLM_API_KEY is set, and fall back to GA Gemini 2.5 when
+    Qwen returns 429 and preview Gemini models return 400/404.
+    """
+    import config.settings as ai_settings
+    import server.ai.client as ai_client
+    from server.ai.gateway import gateway
+    from server.db import SessionLocal
+    from server.models import Itinerary
+
+    ai_client._model_cooldown.clear()
+    gateway.reset()
+
+    monkeypatch.setattr(ai_settings, "LLM_PROVIDER", "qwen")
+    monkeypatch.setattr(ai_settings, "LOCAL_LLM_API_KEY", "gsk_test_groq_key")
+    monkeypatch.setattr(ai_settings, "LOCAL_LLM_MODEL", "qwen/qwen3.8-27b")
+    monkeypatch.setattr(ai_settings, "LOCAL_LLM_BASE_URL", "https://api.groq.com/openai/v1")
+    monkeypatch.setattr(ai_settings, "GEMINI_API_KEY", "dummy_gemini_key")
+    monkeypatch.setattr(ai_settings, "GEMINI_MODEL_CHAIN", ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"])
+
+    t = make_trip(user_a)
+    tid = t["id"]
+    with SessionLocal() as session:
+        session.add(Itinerary(
+            trip_id=tid, version=1, status="succeeded",
+            plan_markdown=PLAN, research_markdown="", days=parse_itinerary(PLAN), transcript=[],
+        ))
+        session.commit()
+
+    calls = []
+
+    async def fake_qwen(system, user, qwen_model, base_url, api_key, timeout, feature, priority):
+        calls.append(("qwen", qwen_model, feature))
+        if feature == "budget_extraction":
+            raise RuntimeError("Error code: 429 - Too Many Requests")
+        return "<think>considering Puri temples</think>Visit Jagannath Temple and Puri Beach!"
+
+    class FakeGenAIModels:
+        def generate_content(self, model, contents, config):
+            calls.append(("gemini", model, config))
+            if model in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+                raise RuntimeError("400 Bad Request: model unavailable in region")
+            resp = MagicMock()
+            resp.text = '{"items": [{"category": "activities", "label": "City Palace", "amount": 300, "basis": "per_person", "source_text": "₹300 per person"}]}'
+            return resp
+
+    fake_genai = MagicMock()
+    fake_genai.models = FakeGenAIModels()
+
+    monkeypatch.setattr(ai_client, "_call_hosted_qwen_text", fake_qwen)
+    monkeypatch.setattr(ai_client, "_get_genai_client", lambda: fake_genai)
+
+    # 1. Budget estimate: Qwen hits 429 -> 3.x Gemini hits 400 -> gemini-2.5-flash succeeds
+    res_budget = user_a.post(f"/api/trips/{tid}/budget/estimate")
+    assert res_budget.status_code == 200
+    assert res_budget.json()["has_estimate"] is True
+    assert res_budget.json()["total"] == 900.0
+    assert [c[1] for c in calls] == [
+        "qwen/qwen3.8-27b",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-2.5-flash",
+    ]
+
+    # 2. @ai chat_reply: Qwen cooled down after 429? Let's clear cooldown and verify Qwen answers & <think> is stripped
+    ai_client._model_cooldown.clear()
+    from server.ai.gateway import gateway
+    gateway.reset()
+    calls.clear()
+
+    from server.ai.agents import chat_reply
+    reply = await chat_reply("Trip to Puri", "", "Yashvi", "Best things to do in Puri?", None)
+    assert reply == "Visit Jagannath Temple and Puri Beach!"
+    assert calls[0][0] == "qwen" and calls[0][1] == "qwen/qwen3.8-27b"
+    ai_client._model_cooldown.clear()
+    gateway.reset()
+
+
+
