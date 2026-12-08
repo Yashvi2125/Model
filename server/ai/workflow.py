@@ -69,9 +69,19 @@ async def _live_research(query: str) -> tuple[str, bool]:
             return "", False
         raw_str = str(raw or "")
         parsed = _parse_structured_data(raw_str)
-        if parsed is None and "results" not in raw_str:
+        if parsed is None and "Summary:" not in raw_str and "results" not in raw_str and not raw_str.strip():
             return "", False
-        return f"\n\n[Live Verified Research Data from Tavily Search]:\n{raw_str}\n", True
+        if isinstance(parsed, dict):
+            lines = [f"Summary: {str(parsed['answer'])[:400]}"] if parsed.get("answer") else []
+            for r in (parsed.get("results") or [])[:3]:
+                if isinstance(r, dict):
+                    title = str(r.get("title") or "").strip()
+                    url = str(r.get("url") or "").strip()
+                    snippet = " ".join(str(r.get("content") or "").split())[:200]
+                    lines.append(f"- {title}: {snippet}" + (f" ({url})" if url else ""))
+            if lines:
+                raw_str = "\n".join(lines)
+        return f"\n\n[Live Verified Research Data from Tavily Search]:\n{raw_str[:1200]}\n", True
     except Exception as exc:  # noqa: BLE001
         log.warning("Live research unavailable: %s", exc)
         return "", False
@@ -93,19 +103,63 @@ def _build_team(model_name: str | None = None):
     custom_client = getattr(_pl, "model_client", None)
     if custom_client is not None and custom_client is not getattr(_gm, "model_client", None):
         client = custom_client
+        researcher_client = custom_client
     elif model_name:
         if "qwen" in model_name.lower():
-            client = _gm.create_qwen_model_client(model=model_name)
+            client = _gm.create_qwen_model_client(model=model_name, max_tokens=3500)
+            researcher_client = _gm.create_qwen_model_client(model=model_name, max_tokens=400)
         else:
             client = create_gemini_model_client(model=model_name)
+            researcher_client = client
     else:
         client = None
+        researcher_client = None
     # max_turns=2 ensures Turn 1 is Planner and Turn 2 is Researcher, minimizing quota usage
     return create_travel_team(
         planner=create_planner_agent(client=client),
-        researcher=create_researcher_agent(client=client),
+        researcher=create_researcher_agent(client=researcher_client),
         max_turns=2,
     )
+
+
+async def _recover_planner_messages(team: Any) -> list[TextMessage] | None:
+    """Recover Turn 1 Travel_Planner output from team state if Turn 2 (Researcher) fails."""
+    save_fn = getattr(team, "save_state", None)
+    if not callable(save_fn):
+        return None
+    try:
+        state = await save_fn()
+    except Exception:
+        return None
+    if not isinstance(state, dict):
+        return None
+
+    agent_states = state.get("agent_states")
+    if not isinstance(agent_states, dict):
+        return None
+
+    # 1. Prefer RoundRobinGroupChatManager message_thread
+    mgr = agent_states.get("RoundRobinGroupChatManager")
+    if isinstance(mgr, dict):
+        thread = mgr.get("message_thread") or []
+        for item in thread:
+            if isinstance(item, dict) and item.get("source") == "Travel_Planner":
+                content = str(item.get("content") or "").strip()
+                if len(content) >= 40:
+                    return [TextMessage(source="Travel_Planner", content=content)]
+
+    # 2. Fallback to Travel_Planner llm_context
+    planner_container = agent_states.get("Travel_Planner")
+    if isinstance(planner_container, dict):
+        inner = planner_container.get("agent_state") or {}
+        llm_ctx = inner.get("llm_context") or {}
+        for item in (llm_ctx.get("messages") or []):
+            if isinstance(item, dict) and item.get("source") == "Travel_Planner":
+                content = str(item.get("content") or "").strip()
+                if len(content) >= 40:
+                    return [TextMessage(source="Travel_Planner", content=content)]
+
+    return None
 
 
 async def generate_plan(prompt: str, search_query: str) -> PlanResult:
@@ -114,7 +168,8 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
     search_context, used = await _live_research(search_query)
     full_task = (f"{prompt}{search_context}\n"
                  "Instructions: Use the real-time research above (if present) to create a detailed, day-by-day itinerary "
-                 "with estimated costs and recommendations. Label costs as estimates unless a source gives a fixed price.")
+                 "with estimated costs and recommendations. Keep descriptions crisp so all days fit completely. "
+                 "Label costs as estimates unless a source gives a fixed price.")
 
     timeout = get_settings().itinerary_timeout_seconds
     settings = get_settings()
@@ -122,10 +177,13 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
     qwen_key = getattr(ai_settings, "LOCAL_LLM_API_KEY", "") or getattr(settings, "local_llm_api_key", "")
     qwen_model = getattr(ai_settings, "LOCAL_LLM_MODEL", "") or getattr(settings, "local_llm_model", "qwen2.5:3b-instruct")
 
-    # Build Gemini model chain
+    # Build Gemini model chain (append GA Gemini 2.5 models if preview/3.x models 400/404 in a region)
     gemini_chain = list(ai_settings.GEMINI_MODEL_CHAIN)
     if not gemini_chain:
         gemini_chain = [ai_settings.GEMINI_MODEL or "gemini-3.5-flash-lite"]
+    for stable_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
+        if stable_m not in gemini_chain:
+            gemini_chain.append(stable_m)
 
     # Candidate chain selection
     if llm_provider == "qwen" and qwen_key:
@@ -148,6 +206,7 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
 
     for model_name in candidate_models:
         log.info("Attempting itinerary generation with model '%s'", model_name)
+        team = None
         try:
             team = _build_team(model_name)
             result = await asyncio.wait_for(
@@ -166,6 +225,23 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
             log.warning("Model '%s' timed out during itinerary planning after %ds", model_name, timeout)
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
+            # If Turn 1 (Travel_Planner) already produced a valid itinerary and Turn 2 (Researcher) failed
+            # (e.g. Groq 429 TPM limit), salvage Turn 1's itinerary instead of discarding it.
+            recovered = await _recover_planner_messages(team) if team is not None else None
+            if recovered:
+                log.warning(
+                    "Researcher (Turn 2) failed on '%s' (%s), returning Turn 1 Travel_Planner itinerary gracefully.",
+                    model_name,
+                    exc,
+                )
+                if is_rate_limit_error(exc):
+                    mark_model_cooldown(model_name, exc)
+                result = type("RecoveredResult", (), {"messages": recovered, "stop_reason": "turn1_recovered"})()
+                model_that_answered = model_name
+                if gateway.is_enabled():
+                    gateway.record_call(feature="itinerary_planning", model=model_name, status=200)
+                break
+
             if gateway.is_enabled():
                 status_code = getattr(exc, "status_code", None) or ("429" if is_rate_limit_error(exc) else "503" if is_overload_error(exc) else "error")
                 gateway.record_call(feature="itinerary_planning", model=model_name, status=status_code)
@@ -174,7 +250,10 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
                 log.warning("Model '%s' hit rate limit during planning (%s); falling back to next model", model_name, exc)
             else:
                 err_str = str(exc).lower()
-                is_recoverable = any(k in err_str for k in ("503", "404", "429", "overloaded", "unavailable", "not_found", "connection", "connect", "timeout"))
+                is_recoverable = any(k in err_str for k in (
+                    "503", "404", "429", "400", "413", "bad request", "bad_request",
+                    "overloaded", "unavailable", "not_found", "location", "connection", "connect", "timeout",
+                ))
                 if is_recoverable or "qwen" in model_name.lower():
                     log.warning("Model '%s' encountered recoverable error (%s); trying next model in chain", model_name, exc)
                 else:

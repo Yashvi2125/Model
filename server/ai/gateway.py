@@ -174,6 +174,7 @@ class AIGateway:
         self.requests_by_status: dict[str, int] = {}
         self.cooldowns: dict[str, float] = {}  # model_name -> expiration epoch seconds
         self._sliding_window_timestamps: list[float] = []
+        self._token_window: dict[str, list[tuple[float, int]]] = {}  # model -> [(ts, total_tokens)]
 
         # Token buckets: model_name -> TokenBucket
         self._buckets: dict[str, TokenBucket] = {}
@@ -192,6 +193,7 @@ class AIGateway:
         self.cooldowns.clear()
         self._sliding_window_timestamps.clear()
         self._buckets.clear()
+        self._token_window.clear()
         self._queue.clear()
 
     def _get_bucket(self, model: str) -> TokenBucket:
@@ -210,6 +212,20 @@ class AIGateway:
         self._sliding_window_timestamps.append(now)
         # Purge timestamps older than 60s
         self._sliding_window_timestamps = [t for t in self._sliding_window_timestamps if now - t < 60]
+
+    def record_tokens(self, model: str, total_tokens: int) -> None:
+        if total_tokens <= 0:
+            return
+        now = time.time()
+        entries = [e for e in self._token_window.get(model, []) if now - e[0] < 60.0]
+        entries.append((now, int(total_tokens)))
+        self._token_window[model] = entries
+
+    def recent_tokens(self, model: str) -> int:
+        now = time.time()
+        entries = [e for e in self._token_window.get(model, []) if now - e[0] < 60.0]
+        self._token_window[model] = entries
+        return sum(t for _, t in entries)
 
     def set_cooldown(self, model: str, seconds: float):
         now = time.time()

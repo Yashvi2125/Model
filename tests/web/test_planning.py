@@ -401,3 +401,88 @@ def test_single_day_swap_modifies_and_persists_itinerary_day(user_a, monkeypatch
     assert refetched_day2["title"] == "Day 2: Art & Eiffel Tower"
     assert "Eiffel Tower" in refetch["plan_markdown"]
 
+
+@pytest.mark.asyncio
+async def test_compact_tavily_formatting_and_qwen_client_limits(monkeypatch):
+    """Verify _live_research compacts verbose Tavily dumps and Qwen client sets max_tokens=3500 / max_retries=0."""
+    import server.ai.workflow as wf
+    import config.settings as ai_settings
+    from models.gemini_model import create_qwen_model_client, create_gemini_model_client, NativeGeminiChatClient
+
+    huge_raw = {
+        "query": "Jaipur travel guide",
+        "follow_up_questions": ["Should I check weather?"],
+        "answer": "Jaipur is famous for forts and palaces." + (" extra" * 150),
+        "images": ["https://img.example.com/1.jpg"],
+        "results": [
+            {"title": "Amber Fort", "url": "https://example.com/amber", "content": "Historic hilltop fort. " * 40, "score": 0.99, "raw_content": None},
+            {"title": "Hawa Mahal", "url": "https://example.com/hawa", "content": "Palace of winds in old city.", "score": 0.95, "raw_content": None},
+        ],
+        "response_time": 1.23,
+    }
+
+    fake_tool = SimpleNamespace(_func=lambda q: str(huge_raw))
+    monkeypatch.setattr(wf, "ai_status", lambda: {"tavily_configured": True})
+    monkeypatch.setattr("utils.tools.create_travel_specific_search_tool", lambda: fake_tool)
+
+    formatted, used = await wf._live_research("Jaipur travel guide")
+    assert used is True
+    assert "Summary:" in formatted
+    assert "Amber Fort" in formatted
+    assert "raw_content" not in formatted
+    assert "follow_up_questions" not in formatted
+    assert len(formatted) < 1400
+
+    monkeypatch.setattr(ai_settings, "LOCAL_LLM_API_KEY", "gsk_test_groq_key")
+    qwen_client = create_qwen_model_client(model="qwen/qwen3.8-27b")
+    assert qwen_client._create_args.get("max_tokens") == 3500
+    assert qwen_client._create_args.get("model") == "qwen/qwen3.8-27b"
+
+    monkeypatch.setattr(ai_settings, "LOCAL_LLM_API_KEY", "")
+    local_client = create_qwen_model_client(model="qwen2.5:3b-instruct")
+    assert local_client._create_args.get("max_tokens") == 2048
+
+    gem_client = create_gemini_model_client(model="gemini-2.5-flash", api_key="dummy_key")
+    assert isinstance(gem_client, NativeGeminiChatClient)
+    assert gem_client._resolved_model == "gemini-2.5-flash"
+
+
+@pytest.mark.asyncio
+async def test_turn1_planner_itinerary_recovered_when_turn2_researcher_hits_429(monkeypatch):
+    """If Travel_Planner (Turn 1) already produced a valid itinerary and Researcher (Turn 2)
+    fails with HTTP 429 TPM, generate_plan returns Turn 1's itinerary instead of failing.
+    """
+    import server.ai.workflow as wf
+    from autogen_ext.models.replay import ReplayChatCompletionClient
+
+    turn1_plan = (
+        "Summary: A balanced 2-day Paris getaway.\n\n"
+        "## Day 1: Iconic Landmarks\n**Morning**\n- Eiffel Tower (₹2500 per person)\n"
+        "**Afternoon**\n- Seine walk\n**Evening**\n- Dinner cruise\n"
+    )
+
+    class FailOnResearcherClient(ReplayChatCompletionClient):
+        def __init__(self):
+            super().__init__(
+                [turn1_plan],
+                model_info={"vision": False, "function_calling": True, "json_output": False, "family": "unknown", "structured_output": False},
+            )
+            self.calls = 0
+
+        async def create(self, *args, **kwargs):
+            self.calls += 1
+            if self.calls >= 2:
+                raise RuntimeError("Error code: 429 - Too Many Requests: Rate limit reached on TPM")
+            return await super().create(*args, **kwargs)
+
+    shared = FailOnResearcherClient()
+    monkeypatch.setattr("agents.planner.model_client", shared)
+    monkeypatch.setattr("agents.researcher.model_client", shared)
+    monkeypatch.setattr(wf, "_live_research", AsyncMock(return_value=("", False)))
+
+    res = await wf.generate_plan("Plan a 2-day trip to Paris", "Paris")
+    assert res.stop_reason == "turn1_recovered"
+    assert "Eiffel Tower" in res.plan
+    assert parse_itinerary(res.plan)["structured"] is True
+
+

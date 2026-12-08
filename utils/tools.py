@@ -42,7 +42,19 @@ def create_travel_specific_search_tool(
         Use this tool to find real-time, verified information for trip planning."""
         try:
             res = tavily_client.invoke({"query": query})
-            return str(res)
+            if isinstance(res, dict):
+                parts = []
+                if res.get("answer"):
+                    parts.append(f"Summary: {str(res['answer'])[:400]}")
+                for item in (res.get("results") or [])[:3]:
+                    if isinstance(item, dict):
+                        title = str(item.get("title") or "").strip()
+                        url = str(item.get("url") or "").strip()
+                        snippet = " ".join(str(item.get("content") or "").split())[:200]
+                        parts.append(f"- {title}: {snippet}" + (f" ({url})" if url else ""))
+                if parts:
+                    return "\n".join(parts)[:1200]
+            return str(res)[:1200]
         except Exception as e:
             return f"Search error for query '{query}': {str(e)}"
 
