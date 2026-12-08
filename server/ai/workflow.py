@@ -177,13 +177,10 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
     qwen_key = getattr(ai_settings, "LOCAL_LLM_API_KEY", "") or getattr(settings, "local_llm_api_key", "")
     qwen_model = getattr(ai_settings, "LOCAL_LLM_MODEL", "") or getattr(settings, "local_llm_model", "qwen2.5:3b-instruct")
 
-    # Build Gemini model chain (append GA Gemini 2.5 models if preview/3.x models 400/404 in a region)
+    # Build Gemini model chain
     gemini_chain = list(ai_settings.GEMINI_MODEL_CHAIN)
     if not gemini_chain:
         gemini_chain = [ai_settings.GEMINI_MODEL or "gemini-3.5-flash-lite"]
-    for stable_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
-        if stable_m not in gemini_chain:
-            gemini_chain.append(stable_m)
 
     # Candidate chain selection
     if llm_provider == "qwen" and qwen_key:

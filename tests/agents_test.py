@@ -41,7 +41,7 @@ def test_missing_keys_produce_errors():
 def test_gemini_model_client_initialization():
     """Verify Gemini model client is configured with expected parameters."""
     client = create_gemini_model_client(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         api_key="test-gemini-key",
     )
     assert client is not None

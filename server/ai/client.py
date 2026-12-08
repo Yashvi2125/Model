@@ -199,6 +199,7 @@ async def _call_hosted_qwen_text(
     timeout: int,
     feature: str,
     priority: int,
+    max_tokens: int = 750,
 ) -> str:
     """Call an OpenAI-compatible hosted Qwen endpoint (e.g. Groq) with gateway metering."""
     import httpx
@@ -215,6 +216,7 @@ async def _call_hosted_qwen_text(
             timeout=timeout,
         )
 
+    clamped_max_tokens = max(1, min(int(max_tokens), 750))
     payload = {
         "model": qwen_model,
         "messages": [
@@ -222,7 +224,7 @@ async def _call_hosted_qwen_text(
             {"role": "user", "content": user},
         ],
         "temperature": 0.4,
-        "max_tokens": 1500,
+        "max_tokens": clamped_max_tokens,
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
@@ -255,8 +257,8 @@ async def llm_text(
     """
     Single-turn text generation.
     When LLM_PROVIDER == 'qwen' and LOCAL_LLM_API_KEY is set (hosted Groq Qwen),
-    tries Qwen first and falls back automatically to Google Gemini on 429/503/errors.
-    Otherwise iterates through the Gemini model chain (appending GA 2.5 fallbacks).
+    tries Qwen first (clamped to <= 750 max_tokens) and falls back automatically to Google Gemini.
+    Otherwise iterates through the configured Gemini model chain.
     """
     settings = get_settings()
     effective_timeout = timeout or settings.ai_timeout_seconds
@@ -269,6 +271,7 @@ async def llm_text(
 
     if llm_provider == "qwen" and _configured(qwen_key) and qwen_url and is_model_available(qwen_model) and gateway.is_model_available(qwen_model):
         try:
+            qwen_max_tokens = 450 if feature == "chat_reply" else 750
             content = await _call_hosted_qwen_text(
                 system=system,
                 user=user,
@@ -278,6 +281,7 @@ async def llm_text(
                 timeout=effective_timeout,
                 feature=feature,
                 priority=priority,
+                max_tokens=qwen_max_tokens,
             )
             log.info("AI call answered successfully by '%s' (feature: %s)", qwen_model, feature)
             if gateway.is_enabled():
@@ -311,9 +315,6 @@ async def llm_text(
     model_chain = list(ai_settings.GEMINI_MODEL_CHAIN)
     if not model_chain:
         model_chain = [ai_settings.GEMINI_MODEL or "gemini-3.5-flash-lite"]
-    for stable_m in ("gemini-2.5-flash", "gemini-2.5-flash-lite"):
-        if stable_m not in model_chain:
-            model_chain.append(stable_m)
 
     # Filter out models currently in cooldown; if all are in cooldown, try all as fallback
     candidate_models = [m for m in model_chain if is_model_available(m)]

@@ -442,9 +442,9 @@ async def test_compact_tavily_formatting_and_qwen_client_limits(monkeypatch):
     local_client = create_qwen_model_client(model="qwen2.5:3b-instruct")
     assert local_client._create_args.get("max_tokens") == 2048
 
-    gem_client = create_gemini_model_client(model="gemini-2.5-flash", api_key="dummy_key")
+    gem_client = create_gemini_model_client(model="gemini-3.5-flash-lite", api_key="dummy_key")
     assert isinstance(gem_client, NativeGeminiChatClient)
-    assert gem_client._resolved_model == "gemini-2.5-flash"
+    assert gem_client._resolved_model == "gemini-3.5-flash-lite"
 
 
 @pytest.mark.asyncio
@@ -489,8 +489,8 @@ async def test_turn1_planner_itinerary_recovered_when_turn2_researcher_hits_429(
 @pytest.mark.asyncio
 async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(user_a, monkeypatch):
     """Verify POST /api/trips/{id}/budget/estimate and @ai chat_reply try hosted Qwen first
-    when LLM_PROVIDER=='qwen' & LOCAL_LLM_API_KEY is set, and fall back to GA Gemini 2.5 when
-    Qwen returns 429 and preview Gemini models return 400/404.
+    when LLM_PROVIDER=='qwen' & LOCAL_LLM_API_KEY is set (clamped to <= 750 max_tokens),
+    and fall back cleanly through GEMINI_MODEL_CHAIN when Qwen returns 429.
     """
     import config.settings as ai_settings
     import server.ai.client as ai_client
@@ -519,8 +519,9 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
 
     calls = []
 
-    async def fake_qwen(system, user, qwen_model, base_url, api_key, timeout, feature, priority):
-        calls.append(("qwen", qwen_model, feature))
+    async def fake_qwen(system, user, qwen_model, base_url, api_key, timeout, feature, priority, max_tokens=750):
+        calls.append(("qwen", qwen_model, feature, max_tokens))
+        assert max_tokens <= 750
         if feature == "budget_extraction":
             raise RuntimeError("Error code: 429 - Too Many Requests")
         return "<think>considering Puri temples</think>Visit Jagannath Temple and Puri Beach!"
@@ -528,7 +529,7 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
     class FakeGenAIModels:
         def generate_content(self, model, contents, config):
             calls.append(("gemini", model, config))
-            if model in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+            if model == "gemini-3.5-flash-lite":
                 raise RuntimeError("400 Bad Request: model unavailable in region")
             resp = MagicMock()
             resp.text = '{"items": [{"category": "activities", "label": "City Palace", "amount": 300, "basis": "per_person", "source_text": "₹300 per person"}]}'
@@ -540,7 +541,7 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
     monkeypatch.setattr(ai_client, "_call_hosted_qwen_text", fake_qwen)
     monkeypatch.setattr(ai_client, "_get_genai_client", lambda: fake_genai)
 
-    # 1. Budget estimate: Qwen hits 429 -> 3.x Gemini hits 400 -> gemini-2.5-flash succeeds
+    # 1. Budget estimate: Qwen (max_tokens=750) hits 429 -> gemini-3.5-flash-lite hits 400 -> gemini-3.1-flash-lite succeeds
     res_budget = user_a.post(f"/api/trips/{tid}/budget/estimate")
     assert res_budget.status_code == 200
     assert res_budget.json()["has_estimate"] is True
@@ -549,19 +550,18 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
         "qwen/qwen3.8-27b",
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
-        "gemini-2.5-flash",
     ]
+    assert calls[0][3] == 750
 
-    # 2. @ai chat_reply: Qwen cooled down after 429? Let's clear cooldown and verify Qwen answers & <think> is stripped
+    # 2. @ai chat_reply: Qwen uses max_tokens=450 and strips <think> tags
     ai_client._model_cooldown.clear()
-    from server.ai.gateway import gateway
     gateway.reset()
     calls.clear()
 
     from server.ai.agents import chat_reply
     reply = await chat_reply("Trip to Puri", "", "Yashvi", "Best things to do in Puri?", None)
     assert reply == "Visit Jagannath Temple and Puri Beach!"
-    assert calls[0][0] == "qwen" and calls[0][1] == "qwen/qwen3.8-27b"
+    assert calls[0][0] == "qwen" and calls[0][1] == "qwen/qwen3.8-27b" and calls[0][3] == 450
     ai_client._model_cooldown.clear()
     gateway.reset()
 
