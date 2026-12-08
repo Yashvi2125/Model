@@ -234,15 +234,24 @@ async def ask_adk_advisor(user_id: str, session_id: str, prompt: str) -> str:
         if gateway.is_enabled():
             gateway.record_call(feature="adk_agent", model=model_name, status=200)
     except asyncio.TimeoutError:
-        log.warning("ADK runner timed out after 60s for user %s", user_id)
+        log.warning("ADK runner timed out after 60s for user %s; falling back to llm_text", user_id)
         if gateway.is_enabled():
             gateway.record_call(feature="adk_agent", model=model_name, status="timeout")
-        return "I took too long to think about that. Please ask a shorter question or try again."
+        try:
+            from server.ai.client import llm_text
+            return await llm_text(ADK_INSTRUCTION, prompt, timeout=45, feature="adk_agent")
+        except Exception:
+            return "I took too long to think about that. Please ask a shorter question or try again."
     except Exception as exc:  # noqa: BLE001
-        log.warning("ADK runner execution error: %s", exc)
+        log.warning("ADK runner execution error (%s); falling back to llm_text", exc)
         if gateway.is_enabled():
             gateway.record_call(feature="adk_agent", model=model_name, status="error")
-        return f"I ran into an issue answering that: {exc}"
+        try:
+            from server.ai.client import llm_text
+            return await llm_text(ADK_INSTRUCTION, prompt, timeout=45, feature="adk_agent")
+        except Exception as fb_exc:  # noqa: BLE001
+            from server.ai.client import friendly_error
+            return f"I ran into an issue answering that: {friendly_error(fb_exc).user_message}"
 
     full_reply = "".join(accumulated_texts).strip()
     return full_reply or "I'm here to help you plan your trip! Ask me about destinations, itineraries, or budgets."

@@ -73,7 +73,7 @@ class NativeGeminiChatClient:
         self._max_tokens = max_tokens
         self._last_usage = None
         self.model_info = {
-            "vision": False,
+            "vision": True,
             "function_calling": True,
             "json_output": True,
             "family": ModelFamily.GEMINI_2_5_FLASH,

@@ -489,8 +489,8 @@ async def test_turn1_planner_itinerary_recovered_when_turn2_researcher_hits_429(
 @pytest.mark.asyncio
 async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(user_a, monkeypatch):
     """Verify POST /api/trips/{id}/budget/estimate and @ai chat_reply try hosted Qwen first
-    when LLM_PROVIDER=='qwen' & LOCAL_LLM_API_KEY is set (clamped to <= 750 max_tokens),
-    and fall back cleanly through GEMINI_MODEL_CHAIN when Qwen returns 429.
+    when LLM_PROVIDER=='qwen' & LOCAL_LLM_API_KEY is set (950/json_mode for budget, 450 for chat),
+    and fall back cleanly through merged GEMINI_MODEL_CHAIN + GEMINI_MODEL/GEMINI_FALLBACK_MODEL when Qwen returns 429.
     """
     import config.settings as ai_settings
     import server.ai.client as ai_client
@@ -519,9 +519,9 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
 
     calls = []
 
-    async def fake_qwen(system, user, qwen_model, base_url, api_key, timeout, feature, priority, max_tokens=750):
-        calls.append(("qwen", qwen_model, feature, max_tokens))
-        assert max_tokens <= 750
+    async def fake_qwen(system, user, qwen_model, base_url, api_key, timeout, feature, priority, max_tokens=750, json_mode=False):
+        calls.append(("qwen", qwen_model, feature, max_tokens, json_mode))
+        assert max_tokens <= 950
         if feature == "budget_extraction":
             raise RuntimeError("Error code: 429 - Too Many Requests")
         return "<think>considering Puri temples</think>Visit Jagannath Temple and Puri Beach!"
@@ -541,7 +541,7 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
     monkeypatch.setattr(ai_client, "_call_hosted_qwen_text", fake_qwen)
     monkeypatch.setattr(ai_client, "_get_genai_client", lambda: fake_genai)
 
-    # 1. Budget estimate: Qwen (max_tokens=750) hits 429 -> gemini-3.5-flash-lite hits 400 -> gemini-3.1-flash-lite succeeds
+    # 1. Budget estimate: Qwen (max_tokens=950, json_mode=True) hits 429 -> gemini-3.5-flash-lite hits 400 -> gemini-3.1-flash-lite succeeds
     res_budget = user_a.post(f"/api/trips/{tid}/budget/estimate")
     assert res_budget.status_code == 200
     assert res_budget.json()["has_estimate"] is True
@@ -551,7 +551,7 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
     ]
-    assert calls[0][3] == 750
+    assert calls[0][3] == 950 and calls[0][4] is True
 
     # 2. @ai chat_reply: Qwen uses max_tokens=450 and strips <think> tags
     ai_client._model_cooldown.clear()
@@ -561,7 +561,47 @@ async def test_budget_estimate_and_chat_reply_qwen_primary_with_gemini_fallback(
     from server.ai.agents import chat_reply
     reply = await chat_reply("Trip to Puri", "", "Yashvi", "Best things to do in Puri?", None)
     assert reply == "Visit Jagannath Temple and Puri Beach!"
-    assert calls[0][0] == "qwen" and calls[0][1] == "qwen/qwen3.8-27b" and calls[0][3] == 450
+    assert calls[0][0] == "qwen" and calls[0][1] == "qwen/qwen3.8-27b" and calls[0][3] == 450 and calls[0][4] is False
+
+    # 3. Truncated JSON recovery in extract_json() + reasoning_effort="none" payload verification
+    truncated = '<think>thinking</think>{"items": [{"category": "activities", "label": "Sarnath", "amount": 200, "basis": "per_person", "source_text": "Rs 200"}, {"category": "food", "label": "Lassi'
+    recovered = ai_client.extract_json(truncated)
+    assert len(recovered["items"]) == 1 and recovered["items"][0]["label"] == "Sarnath"
+
+    # 4. GEMINI_MODEL + GEMINI_FALLBACK_MODEL merged even when GEMINI_MODEL_CHAIN has only 1 entry
+    monkeypatch.setattr(ai_settings, "LLM_PROVIDER", "gemini")
+    monkeypatch.setattr(ai_settings, "GEMINI_MODEL_CHAIN", ["gemini-3.1-flash-lite"])
+    monkeypatch.setattr(ai_settings, "GEMINI_MODEL", "gemini-3.1-flash-lite")
+    monkeypatch.setattr(ai_settings, "GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+    chain_calls = []
+
+    class ChainModels:
+        def generate_content(self, model, contents, config):
+            chain_calls.append(model)
+            if model == "gemini-3.1-flash-lite":
+                raise RuntimeError("503 UNAVAILABLE")
+            resp = MagicMock()
+            resp.text = "Recovered on fallback"
+            return resp
+
+    fake_chain_genai = MagicMock()
+    fake_chain_genai.models = ChainModels()
+    monkeypatch.setattr(ai_client, "_get_genai_client", lambda: fake_chain_genai)
+    out_txt = await ai_client.llm_text("sys", "usr")
+    assert out_txt == "Recovered on fallback"
+    assert chain_calls == ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+
+    # 5. ADK advisor falls back to llm_text on regional/API errors
+    import server.ai.adk_agent as adk_mod
+    fake_runner = MagicMock()
+    async def broken_stream(*a, **k):
+        raise RuntimeError("400 FAILED_PRECONDITION")
+        yield  # pragma: no cover
+    fake_runner.run_async = broken_stream
+    monkeypatch.setattr(adk_mod, "get_adk_runner", lambda: fake_runner)
+    adk_reply = await adk_mod.ask_adk_advisor("u1", "s1", "Where to stay in Varanasi?")
+    assert adk_reply == "Recovered on fallback"
+
     ai_client._model_cooldown.clear()
     gateway.reset()
 

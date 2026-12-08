@@ -63,6 +63,20 @@ LOCAL_INTENT_SCHEMA = {
 }
 
 
+_THINK_BLOCK_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+
+
+def _clean_json_text(raw: str) -> str:
+    """Strip Qwen3 <think> blocks and markdown code fences before json.loads."""
+    txt = _THINK_BLOCK_RE.sub("", str(raw or ""))
+    txt = re.sub(r"<think>[\s\S]*$", "", txt, flags=re.IGNORECASE).strip()
+    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt, flags=re.MULTILINE).strip()
+    start, end = txt.find("{"), txt.rfind("}")
+    if start != -1 and end > start:
+        return txt[start: end + 1]
+    return txt
+
+
 async def _call_local_or_remote_chat(
     client: httpx.AsyncClient,
     base_url: str,
@@ -99,7 +113,12 @@ async def _call_local_or_remote_chat(
             "max_tokens": num_predict,
             "response_format": {"type": "json_object"},
         }
+        if "qwen3" in model_name.lower():
+            payload["reasoning_effort"] = "none"
         resp = await client.post(url, json=payload, headers=headers)
+        if getattr(resp, "status_code", None) == 400 and isinstance(getattr(resp, "text", None), str) and "reasoning_effort" in resp.text.lower() and "reasoning_effort" in payload:
+            payload.pop("reasoning_effort", None)
+            resp = await client.post(url, json=payload, headers=headers)
         if hasattr(resp, "raise_for_status"):
             res = resp.raise_for_status()
             if asyncio.iscoroutine(res):
@@ -185,7 +204,7 @@ async def classify_message_intent(
             )
 
         latency_ms = int((time.time() - t0) * 1000)
-        parsed = json.loads(raw_content)
+        parsed = json.loads(_clean_json_text(raw_content))
         intent = parsed.get("intent", "").strip().lower()
 
         if intent in ALLOWED_INTENTS:
@@ -404,7 +423,7 @@ async def extract_preferences_ollama(
             )
 
         latency_ms = int((time.time() - t0) * 1000)
-        parsed_json = json.loads(raw_content)
+        parsed_json = json.loads(_clean_json_text(raw_content))
         normalized = normalize_extracted_json(parsed_json)
 
         from server.ai.agents import ExtractedPreferences
@@ -587,11 +606,11 @@ async def swap_itinerary_day(
                 model_name=model_name,
                 messages=messages,
                 schema=DAY_SWAP_SCHEMA,
-                num_predict=384,
+                num_predict=700 if key else 384,
             )
 
         latency_ms = int((time.time() - t0) * 1000)
-        parsed = json.loads(raw_content)
+        parsed = json.loads(_clean_json_text(raw_content))
 
         if not isinstance(parsed, dict) or "sections" not in parsed:
             raise ValueError("Invalid day structure returned")
@@ -703,11 +722,11 @@ async def generate_packing_list(
                 model_name=model_name,
                 messages=messages,
                 schema=PACKING_SCHEMA,
-                num_predict=384,
+                num_predict=650 if key else 384,
             )
 
         latency_ms = int((time.time() - t0) * 1000)
-        parsed = json.loads(raw_content)
+        parsed = json.loads(_clean_json_text(raw_content))
         items = parsed.get("items", []) if isinstance(parsed, dict) else []
 
         if not items:
@@ -803,11 +822,11 @@ async def summarize_chat_messages(
                 model_name=model_name,
                 messages=messages,
                 schema=CHAT_SUMMARY_SCHEMA,
-                num_predict=256,
+                num_predict=450 if key else 256,
             )
 
         latency_ms = int((time.time() - t0) * 1000)
-        parsed = json.loads(raw_content)
+        parsed = json.loads(_clean_json_text(raw_content))
         bullets = parsed.get("bullets", []) if isinstance(parsed, dict) else []
 
         if not bullets:

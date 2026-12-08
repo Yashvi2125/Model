@@ -177,10 +177,17 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
     qwen_key = getattr(ai_settings, "LOCAL_LLM_API_KEY", "") or getattr(settings, "local_llm_api_key", "")
     qwen_model = getattr(ai_settings, "LOCAL_LLM_MODEL", "") or getattr(settings, "local_llm_model", "qwen2.5:3b-instruct")
 
-    # Build Gemini model chain
-    gemini_chain = list(ai_settings.GEMINI_MODEL_CHAIN)
+    # Build Gemini model chain (merge GEMINI_MODEL & GEMINI_FALLBACK_MODEL if omitted from GEMINI_MODEL_CHAIN)
+    gemini_chain = []
+    for m in [
+        *list(ai_settings.GEMINI_MODEL_CHAIN or []),
+        getattr(ai_settings, "GEMINI_MODEL", None),
+        getattr(ai_settings, "GEMINI_FALLBACK_MODEL", None),
+    ]:
+        if m and m not in gemini_chain:
+            gemini_chain.append(m)
     if not gemini_chain:
-        gemini_chain = [ai_settings.GEMINI_MODEL or "gemini-3.5-flash-lite"]
+        gemini_chain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
     # Candidate chain selection
     if llm_provider == "qwen" and qwen_key:
@@ -194,8 +201,9 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
         model_chain = gemini_chain
 
     candidate_models = [m for m in model_chain if is_model_available(m)]
-    if not candidate_models:
-        candidate_models = model_chain
+    for m in model_chain:
+        if m not in candidate_models:
+            candidate_models.append(m)
 
     result = None
     last_exc = None
@@ -265,11 +273,13 @@ async def generate_plan(prompt: str, search_query: str) -> PlanResult:
         src, txt = getattr(m, "source", "agent"), _text(m)
         if src == "User" or not txt:
             continue
-        transcript.append({"source": src, "content": txt})
+        cleaned_txt = re.sub(r"<think>[\s\S]*?</think>", "", txt, flags=re.IGNORECASE)
+        cleaned_txt = re.sub(r"<think>[\s\S]*$", "", cleaned_txt, flags=re.IGNORECASE).strip()
+        transcript.append({"source": src, "content": cleaned_txt})
         if src == "Travel_Planner":
-            plan = re.sub(rf"\s*{re.escape(word)}\W*$", "", txt, flags=re.IGNORECASE).strip()
+            plan = re.sub(rf"\s*{re.escape(word)}\W*$", "", cleaned_txt, flags=re.IGNORECASE).strip()
         elif src == "Researcher":
-            research = re.sub(rf"\s*{re.escape(word)}\W*$", "", txt, flags=re.IGNORECASE).strip()
+            research = re.sub(rf"\s*{re.escape(word)}\W*$", "", cleaned_txt, flags=re.IGNORECASE).strip()
 
     # Rule 5: A run that ends without a completed itinerary must be reported as a failure
     # with a Retry button and never saved as a valid version.

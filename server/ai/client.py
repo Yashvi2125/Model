@@ -200,6 +200,7 @@ async def _call_hosted_qwen_text(
     feature: str,
     priority: int,
     max_tokens: int = 750,
+    json_mode: bool = False,
 ) -> str:
     """Call an OpenAI-compatible hosted Qwen endpoint (e.g. Groq) with gateway metering."""
     import httpx
@@ -216,7 +217,8 @@ async def _call_hosted_qwen_text(
             timeout=timeout,
         )
 
-    clamped_max_tokens = max(1, min(int(max_tokens), 750))
+    # Keep <= 950 so Groq's 1,000 OTPM limit passes while leaving room for multi-day JSON
+    clamped_max_tokens = max(1, min(int(max_tokens), 950))
     payload = {
         "model": qwen_model,
         "messages": [
@@ -226,10 +228,20 @@ async def _call_hosted_qwen_text(
         "temperature": 0.4,
         "max_tokens": clamped_max_tokens,
     }
+    if "qwen3" in qwen_model.lower():
+        payload["reasoning_effort"] = "none"
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     async with httpx.AsyncClient(timeout=float(timeout)) as http:
         resp = await http.post(f"{norm_url}/chat/completions", json=payload, headers=headers)
+        if resp.status_code == 400 and "reasoning_effort" in resp.text.lower() and "reasoning_effort" in payload:
+            payload.pop("reasoning_effort", None)
+            resp = await http.post(f"{norm_url}/chat/completions", json=payload, headers=headers)
+        if resp.status_code == 400 and "response_format" in resp.text.lower() and "response_format" in payload:
+            payload.pop("response_format", None)
+            resp = await http.post(f"{norm_url}/chat/completions", json=payload, headers=headers)
         if resp.status_code >= 400:
             raise RuntimeError(f"Error code: {resp.status_code} - {resp.text[:300]}")
         body = resp.json()
@@ -253,11 +265,12 @@ async def llm_text(
     timeout: int | None = None,
     feature: str = "single_turn",
     priority: int = PRIORITY_URGENT,
+    json_mode: bool = False,
 ) -> str:
     """
     Single-turn text generation.
     When LLM_PROVIDER == 'qwen' and LOCAL_LLM_API_KEY is set (hosted Groq Qwen),
-    tries Qwen first (clamped to <= 750 max_tokens) and falls back automatically to Google Gemini.
+    tries Qwen first (clamped to <= 950 max_tokens, <= 450 for chat_reply) and falls back automatically to Google Gemini.
     Otherwise iterates through the configured Gemini model chain.
     """
     settings = get_settings()
@@ -271,7 +284,7 @@ async def llm_text(
 
     if llm_provider == "qwen" and _configured(qwen_key) and qwen_url and is_model_available(qwen_model) and gateway.is_model_available(qwen_model):
         try:
-            qwen_max_tokens = 450 if feature == "chat_reply" else 750
+            qwen_max_tokens = 450 if feature == "chat_reply" else (950 if json_mode else 750)
             content = await _call_hosted_qwen_text(
                 system=system,
                 user=user,
@@ -282,6 +295,7 @@ async def llm_text(
                 feature=feature,
                 priority=priority,
                 max_tokens=qwen_max_tokens,
+                json_mode=json_mode,
             )
             log.info("AI call answered successfully by '%s' (feature: %s)", qwen_model, feature)
             if gateway.is_enabled():
@@ -312,14 +326,22 @@ async def llm_text(
                     gateway.learn_429(qwen_model, parse_retry_delay(exc))
             log.warning("Hosted Qwen '%s' failed (%s) for feature '%s'; falling back to Gemini", qwen_model, exc, feature)
 
-    model_chain = list(ai_settings.GEMINI_MODEL_CHAIN)
+    model_chain = []
+    for m in [
+        *list(ai_settings.GEMINI_MODEL_CHAIN or []),
+        getattr(ai_settings, "GEMINI_MODEL", None),
+        getattr(ai_settings, "GEMINI_FALLBACK_MODEL", None),
+    ]:
+        if m and m not in model_chain:
+            model_chain.append(m)
     if not model_chain:
-        model_chain = [ai_settings.GEMINI_MODEL or "gemini-3.5-flash-lite"]
+        model_chain = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
-    # Filter out models currently in cooldown; if all are in cooldown, try all as fallback
+    # Try non-cooled models first, then any remaining cooled-down models in chain as last resort
     candidate_models = [m for m in model_chain if is_model_available(m)]
-    if not candidate_models:
-        candidate_models = model_chain
+    for m in model_chain:
+        if m not in candidate_models:
+            candidate_models.append(m)
 
     try:
         client = _get_genai_client()
@@ -421,16 +443,30 @@ async def llm_text(
 
 def extract_json(text: str) -> dict[str, Any]:
     t = re.sub(r"^```(?:json)?|```$", "", _strip_thinking(text), flags=re.MULTILINE).strip()
-    start, end = t.find("{"), t.rfind("}")
-    if start == -1 or end <= start:
+    start = t.find("{")
+    if start == -1:
         raise AIError("The AI response couldn't be understood. Please try again.")
-    try:
-        data = json.loads(t[start: end + 1])
-    except json.JSONDecodeError as exc:
-        raise AIError("The AI response couldn't be understood. Please try again.") from exc
-    if not isinstance(data, dict):
-        raise AIError("The AI response couldn't be understood. Please try again.")
-    return data
+    end = t.rfind("}")
+    if end > start:
+        try:
+            data = json.loads(t[start: end + 1])
+            if isinstance(data, dict):
+                return data
+        except json.JSONDecodeError:
+            pass
+    # Recover completed objects from a truncated top-level array (e.g. {"items": [{...}, {"category": "fo...)
+    frag = t[start:]
+    for key in ('"items"', '"conflicts"', '"suggestions"', '"sections"', '"bullets"'):
+        if key in frag and "[" in frag:
+            for m in reversed(list(re.finditer(r"\}", frag))):
+                candidate = frag[: m.end()] + "]}"
+                try:
+                    data = json.loads(candidate)
+                    if isinstance(data, dict):
+                        return data
+                except json.JSONDecodeError:
+                    continue
+    raise AIError("The AI response couldn't be understood. Please try again.")
 
 
 async def llm_json(
@@ -440,4 +476,4 @@ async def llm_json(
     feature: str = "single_turn",
     priority: int = PRIORITY_URGENT,
 ) -> dict[str, Any]:
-    return extract_json(await llm_text(system, user, timeout, feature=feature, priority=priority))
+    return extract_json(await llm_text(system, user, timeout, feature=feature, priority=priority, json_mode=True))
